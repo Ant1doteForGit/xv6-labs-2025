@@ -104,4 +104,11 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  int in_readyq;               
+  struct proc *rq_next;     
+
+  int queue_level; // For MLFQ: 0 = highest, 1 = medium, 2 = lowest
+  int remaining_ticks; // For MLFQ: ticks left in current time quantum
+  uint64 last_boost_tick;
 };

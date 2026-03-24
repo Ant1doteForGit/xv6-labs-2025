@@ -6,6 +6,13 @@
 #include "proc.h"
 #include "defs.h"
 
+#define Q0_SLICE 3
+#define Q1_SLICE 6
+#define Q2_SLICE 12
+#define BOOST_INTERVAL 100
+
+uint64 global_ticks = 0;
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -26,6 +33,14 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+// ===== Provided baseline RR instrumentation =====
+// Time quantum can be changed at runtime by writing rr_quantum from a helper syscall.
+int rr_quantum = 1;
+uint rr_slice_used[NPROC];
+uint rr_wait_ticks[NPROC];
+uint rr_run_ticks[NPROC];
+
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -43,6 +58,34 @@ proc_mapstacks(pagetable_t kpgtbl)
   }
 }
 
+static struct proc *rq_head = 0;
+static struct proc *rq_tail = 0;
+struct spinlock rq_lock;
+
+static void rq_push(struct proc *p) {
+  acquire(&rq_lock);
+  if (p->in_readyq) { release(&rq_lock); return; }
+  p->rq_next = 0;
+  p->in_readyq = 1;
+  if (rq_tail) rq_tail->rq_next = p;
+  else rq_head = p;
+  rq_tail = p;
+  release(&rq_lock);
+}
+
+static struct proc* rq_pop(void) {
+  acquire(&rq_lock);
+  struct proc *p = rq_head;
+  if (p) {
+    rq_head = p->rq_next;
+    if (rq_head == 0) rq_tail = 0;
+    p->rq_next = 0;
+    p->in_readyq = 0;
+  }
+  release(&rq_lock);
+  return p;
+}
+
 // initialize the proc table.
 void
 procinit(void)
@@ -51,10 +94,17 @@ procinit(void)
   
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&rq_lock, "ready_queue");
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
-      p->state = UNUSED;
+      rr_slice_used[p - proc] = 0;
+  rr_wait_ticks[p - proc] = 0;
+  rr_run_ticks[p - proc] = 0;
+  p->state = UNUSED;
       p->kstack = KSTACK((int) (p - proc));
+      rr_slice_used[p - proc] = 0;
+      rr_wait_ticks[p - proc] = 0;
+      rr_run_ticks[p - proc] = 0;
   }
 }
 
@@ -124,6 +174,12 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->in_readyq = 0;
+  p->rq_next = 0;
+
+  //MLFQ initialization
+  p->queue_level = 0;
+  p->remaining_ticks = Q0_SLICE;
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -168,6 +224,9 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  rr_slice_used[p - proc] = 0;
+  rr_wait_ticks[p - proc] = 0;
+  rr_run_ticks[p - proc] = 0;
   p->state = UNUSED;
 }
 
@@ -227,11 +286,12 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+  rq_push(p);
 
   release(&p->lock);
 }
 
-// Shrink user memory by n bytes.
+// Grow or shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
 int
 growproc(int n)
@@ -241,6 +301,9 @@ growproc(int n)
 
   sz = p->sz;
   if(n > 0){
+    if(sz + n > TRAPFRAME) {
+      return -1;
+    }
     if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
       return -1;
     }
@@ -297,6 +360,7 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  rq_push(np);
   release(&np->lock);
 
   return pid;
@@ -411,6 +475,70 @@ kwait(uint64 addr)
   }
 }
 
+
+
+// Baseline RR helpers (used by trap.c timer interrupt and user tests).
+void
+rr_set_quantum(int q)
+{
+  if(q < 1)
+    q = 1;
+  if(q > 64)
+    q = 64;
+  rr_quantum = q;
+}
+
+int
+rr_get_quantum(void)
+{
+  return rr_quantum;
+}
+
+uint
+rr_get_avg_waiting_time(void)
+{
+  uint sum = 0;
+  int n = 0;
+  struct proc *p;
+
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->pid > 0){
+      sum += rr_wait_ticks[p - proc];
+      n++;
+    }
+    release(&p->lock);
+  }
+
+  return n ? (sum / n) : 0;
+}
+
+void
+rr_on_timer_tick(void)
+{
+  struct proc *cur = myproc();
+  struct proc *p;
+
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state == RUNNABLE)
+      rr_wait_ticks[p - proc]++;
+    release(&p->lock);
+  }
+
+  if(cur == 0)
+    return;
+
+  int idx = cur - proc;
+  rr_run_ticks[idx]++;
+  rr_slice_used[idx]++;
+
+  if(cur->state == RUNNING && rr_slice_used[idx] >= (uint)rr_quantum){
+    rr_slice_used[idx] = 0;
+    yield();
+  }
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -435,7 +563,8 @@ scheduler(void)
     intr_off();
 
     int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
+    p = rq_pop();
+    if (p) {
       acquire(&p->lock);
       if(p->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
@@ -449,11 +578,17 @@ scheduler(void)
         // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
+        
+        if (p->state == RUNNABLE) {
+          rq_push(p);
+        }
       }
       release(&p->lock);
     }
+    
     if(found == 0) {
       // nothing to run; stop running on this core until an interrupt.
+      intr_on();
       asm volatile("wfi");
     }
   }
@@ -493,6 +628,7 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+  rq_push(p);
   sched();
   release(&p->lock);
 }
@@ -577,6 +713,7 @@ wakeup(void *chan)
       acquire(&p->lock);
       if(p->state == SLEEPING && p->chan == chan) {
         p->state = RUNNABLE;
+        rq_push(p);
       }
       release(&p->lock);
     }
@@ -598,6 +735,7 @@ kkill(int pid)
       if(p->state == SLEEPING){
         // Wake process from sleep().
         p->state = RUNNABLE;
+        rq_push(p);
       }
       release(&p->lock);
       return 0;
